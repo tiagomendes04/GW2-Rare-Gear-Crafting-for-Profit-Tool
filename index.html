@@ -1,0 +1,492 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <title>GW2 Crafting Profit Tool</title>
+  <style>
+    body { font-family: Arial, sans-serif; margin: 20px; }
+    #table-container { height: 400px; overflow-y: auto; border: 1px solid #ddd; }
+    #profit-table-container { height: 400px; overflow-y: auto; border: 1px solid #ddd; margin-top: 10px; }
+    table { border-collapse: collapse; width: 100%; }
+    th, td { border: 1px solid #ddd; padding: 6px; text-align: left; }
+    th { background: #f4f4f4; position: sticky; top: 0; z-index: 1; }
+    td.cheapest { border: 2px solid #f39c12 !important; }
+    td.profit-highlight { 
+      border: 2px solid #2ecc71 !important; 
+      font-weight: bold; 
+      background-color: #d5f4e6 !important;
+    }
+    td.loss { 
+      border: 2px solid #e74c3c !important; 
+      color: #e74c3c;
+    }
+    button { margin-top: 10px; padding: 8px 12px; border: none; border-radius: 4px; background: #3498db; color: white; cursor: pointer; }
+    button:hover { background: #2980b9; }
+    .section { margin-top: 20px; }
+    .section h2 { margin-bottom: 10px; }
+    .method-column { min-width: 120px; }
+  </style>
+</head>
+<body>
+  <h1>GW2 Rare Crafting Profit Tool</h1>
+  <button id="refreshBtn">Refresh Item List</button>
+  <p id="status">Loading data...</p>
+
+  <div class="section">
+    <h2>Craftable Items (Sorted by Craft Cost)</h2>
+    <div id="table-container">
+      <table id="results">
+        <thead>
+          <tr>
+            <th>Item</th>
+            <th>Professions</th>
+            <th>Fine Material</th>
+            <th>Craft Cost</th>
+            <th>TP Instant Buy Price</th>
+            <th>Quantity Available</th>
+          </tr>
+        </thead>
+        <tbody></tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="section">
+    <h2>Ecto Profit Methods (Per Ecto)</h2>
+    <table id="ecto-methods">
+      <thead>
+        <tr>
+          <th>Method</th>
+          <th>Profit per Ecto</th>
+        </tr>
+      </thead>
+      <tbody></tbody>
+    </table>
+  </div>
+
+  <div class="section">
+    <h2>Salvage Profit per Item (Sorted by Best Profit)</h2>
+    <div id="profit-table-container">
+      <table id="profit-results">
+        <thead>
+          <tr>
+            <th>Item</th>
+            <th class="method-column">Ecto TP (0.85)</th>
+            <th class="method-column">Ecto OTC (0.9)</th>
+            <th class="method-column">Dust TP (0.85)</th>
+            <th class="method-column">Dust OTC (0.9)</th>
+          </tr>
+        </thead>
+        <tbody></tbody>
+      </table>
+    </div>
+  </div>
+
+<script>
+const API = "https://api.guildwars2.com/v2";
+const STORAGE_KEY = "rareCraftables";
+const RECIPE_CACHE_KEY = "recipeCache";
+const PRICE_CACHE_KEY = "priceCache";
+
+const ECTO_ID = 19721;
+const DUST_ID = 24277;
+const SALVAGE_COST = 60; // copper per salvage
+const ECTO_AVG = 0.9; // average ectos from rare lvl 68+ with Silver-Fed
+const DUST_AVG = 1.85; // average dust from one ecto
+const TP_FEE_RATE = 0.85; // 15% TP fees
+const OTC_RATE = 0.9; // 10% OTC fees
+
+const FINE_MATERIALS = {
+  24299: 'Intricate Totem',
+  24341: 'Large Bone',
+  24350: 'Large Claw',
+  24356: 'Large Fang',
+  24288: 'Large Scale',
+  24276: 'Pile of Incandescent Dust',
+  24282: 'Potent Venom Sac',
+  24294: 'Vial of Potent Blood'
+};
+
+/* Utility */
+function formatCoins(copper) {
+  if (!Number.isFinite(copper)) return "-";
+  copper = Math.round(copper);
+  const gold = Math.floor(copper / 10000);
+  const silver = Math.floor((copper % 10000) / 100);
+  const copperR = copper % 100;
+  return gold ? `${gold}g${silver}s${copperR}c` : silver ? `${silver}s${copperR}c` : `${copperR}c`;
+}
+
+// Round to nearest copper (avoid floating point issues)
+function roundToCopper(value) {
+  return Math.round(value);
+}
+
+/* Fetch helpers */
+async function fetchAllIds(endpoint) {
+  let attempts = 0;
+  const maxAttempts = 5;
+  while (attempts < maxAttempts) {
+    try {
+      const res = await fetch(endpoint);
+      if (res.status === 429) {
+        attempts++;
+        await new Promise(resolve => setTimeout(resolve, 1000 * attempts));
+        continue;
+      }
+      if (!res.ok) throw new Error(`Failed to fetch ${endpoint}`);
+      return await res.json();
+    } catch (e) {
+      attempts++;
+      if (attempts >= maxAttempts) throw e;
+      await new Promise(resolve => setTimeout(resolve, 1000 * attempts));
+    }
+  }
+  throw new Error(`Failed to fetch ${endpoint} after ${maxAttempts} attempts`);
+}
+
+async function fetchChunk(url, chunk) {
+  let attempts = 0;
+  const maxAttempts = 5;
+  while (attempts < maxAttempts) {
+    try {
+      const res = await fetch(`${url}?ids=${chunk.join(",")}`);
+      if (res.status === 429) {
+        attempts++;
+        await new Promise(resolve => setTimeout(resolve, 1000 * attempts));
+        continue;
+      }
+      if (!res.ok) throw new Error(`Failed fetch ${url} for chunk`);
+      return await res.json();
+    } catch (e) {
+      attempts++;
+      if (attempts >= maxAttempts) throw e;
+      await new Promise(resolve => setTimeout(resolve, 1000 * attempts));
+    }
+  }
+  throw new Error(`Failed fetch ${url} after ${maxAttempts} attempts`);
+}
+
+async function fetchBatch(url, ids, chunkSize = 200, concurrency = 5) {
+  const chunks = [];
+  for (let i = 0; i < ids.length; i += chunkSize) {
+    chunks.push(ids.slice(i, i + chunkSize));
+  }
+
+  const results = [];
+  for (let i = 0; i < chunks.length; i += concurrency) {
+    const group = chunks.slice(i, i + concurrency).map(chunk => fetchChunk(url, chunk));
+    const groupResults = await Promise.all(group);
+    groupResults.forEach(r => results.push(...r));
+
+    // Update progress every group
+    document.getElementById('status').textContent = 
+      `Fetching ${url}... ${Math.round(((i + concurrency) / chunks.length) * 100)}%`;
+  }
+  return results;
+}
+
+function loadCache(key) {
+  const raw = localStorage.getItem(key);
+  if (!raw) return null;
+  try { return JSON.parse(raw); } catch { return null; }
+}
+function saveCache(key, data) { localStorage.setItem(key, JSON.stringify(data)); }
+
+/* Build craftable list & recipe cache */
+async function buildCraftableList() {
+  document.getElementById('status').textContent = 'Fetching recipe ids...';
+  const recipeIds = await fetchAllIds(`${API}/recipes`);
+
+  document.getElementById('status').textContent = `Fetching ${recipeIds.length} recipes... (this may take a minute)`;
+  const recipes = await fetchBatch(`${API}/recipes`, recipeIds);
+
+  const recipeCache = {};
+  recipes.forEach(r => {
+    if (!recipeCache[r.output_item_id]) recipeCache[r.output_item_id] = [];
+    recipeCache[r.output_item_id].push(r);
+  });
+  saveCache(RECIPE_CACHE_KEY, recipeCache);
+
+  document.getElementById('status').textContent = 'Fetching items...';
+  const outputIds = [...new Set(recipes.map(r => r.output_item_id))]; // Remove duplicates
+  const items = await fetchBatch(`${API}/items`, outputIds);
+
+  const itemMap = new Map(items.map(i => [i.id, i]));
+
+  document.getElementById('status').textContent = 'Filtering rare craftables...';
+  const filtered = recipes.filter(r => {
+    const it = itemMap.get(r.output_item_id);
+    return it && it.rarity === 'Rare' && (it.type === 'Armor' || it.type === 'Weapon') && it.level >= 68;
+  });
+
+  const craftables = filtered.map(r => ({
+    output_item_id: r.output_item_id,
+    ingredients: r.ingredients,
+    name: itemMap.get(r.output_item_id).name,
+    disciplines: r.disciplines // Store disciplines from the recipe
+  }));
+
+  saveCache(STORAGE_KEY, craftables);
+  document.getElementById('status').textContent = `Found ${craftables.length} rare craftables`;
+  return craftables;
+}
+
+/* Collect all IDs recursively */
+function collectAllIds(outputs, recipeCache) {
+  const ids = new Set();
+  const stack = [...outputs];
+  while (stack.length) {
+    const id = stack.pop();
+    if (ids.has(id)) continue;
+    ids.add(id);
+    const recipes = recipeCache[id] || [];
+    for (const r of recipes) if (r.ingredients) r.ingredients.forEach(ing => stack.push(ing.item_id));
+  }
+  return Array.from(ids);
+}
+
+/* Fetch prices */
+async function fetchPrices(ids) {
+  if (!ids.length) return {};
+  document.getElementById('status').textContent = `Fetching prices for ${ids.length} items...`;
+  const pricesArr = await fetchBatch(`${API}/commerce/prices`, ids);
+  const map = {};
+  pricesArr.forEach(p => {
+    map[p.id] = {
+      tpSell: p.sells?.unit_price ?? null,
+      tpQuantity: p.sells?.quantity ?? 0,
+      tpBuy: p.buys?.unit_price ?? null
+    };
+  });
+  saveCache(PRICE_CACHE_KEY, map);
+  return map;
+}
+
+/* Compute craft cost: leaf → buy order price, non-leaf → craft recursively using cheapest recipe */
+async function computeCraftCost(itemId, priceMap, recipeCache, memo = {}) {
+  if (memo.hasOwnProperty(itemId)) return memo[itemId];
+
+  const recipes = recipeCache[itemId] || [];
+
+  // Leaf - use buy order price (tpBuy)
+  if (!recipes.length) {
+    const price = priceMap[itemId] || {};
+    const buyPrice = Number.isFinite(price.tpBuy) && price.tpBuy > 0 ? price.tpBuy : Infinity;
+    memo[itemId] = buyPrice;
+    return memo[itemId];
+  }
+
+  // Non-leaf - always craft using best recipe
+  let bestRecipe = Infinity;
+  for (const rec of recipes) {
+    let sum = 0, valid = true;
+    const outputCount = rec.output_item_count || 1;
+    for (const ing of rec.ingredients) {
+      const ingCost = await computeCraftCost(ing.item_id, priceMap, recipeCache, memo);
+      if (!Number.isFinite(ingCost)) { 
+        valid = false; 
+        break; 
+      }
+      sum += (ing.count || 1) * ingCost;
+    }
+    if (valid) {
+      const perUnitCost = roundToCopper(sum / outputCount);
+      bestRecipe = Math.min(bestRecipe, perUnitCost);
+    }
+  }
+  memo[itemId] = bestRecipe === Infinity ? Infinity : bestRecipe;
+  return memo[itemId];
+}
+
+/* Find the fine material in the recipe tree */
+function findFineMaterial(itemId, recipeCache, visited = new Set()) {
+  if (visited.has(itemId)) return null;
+  visited.add(itemId);
+
+  const recipes = recipeCache[itemId] || [];
+
+  if (!recipes.length) {
+    // leaf, check if fine material
+    if (FINE_MATERIALS[itemId]) return itemId;
+    return null;
+  }
+
+  // Non-leaf, recurse through ingredients
+  for (const rec of recipes) {
+    for (const ing of rec.ingredients) {
+      const mat = findFineMaterial(ing.item_id, recipeCache, visited);
+      if (mat) return mat;
+    }
+  }
+  return null;
+}
+
+/* Update ecto methods table */
+function updateEctoMethodsTable(ectoPrice, dustPrice) {
+  // Ecto methods (per ecto)
+  const ectoTP = ectoPrice * TP_FEE_RATE;
+  const ectoOTC = ectoPrice * OTC_RATE;
+  
+  // Dust methods (per ecto) - salvage ecto to dust first
+  const dustFromEctoTP = (DUST_AVG * dustPrice * TP_FEE_RATE) - SALVAGE_COST;
+  const dustFromEctoOTC = (DUST_AVG * dustPrice * OTC_RATE) - SALVAGE_COST;
+  
+  const methods = [
+    { method: 'Ecto TP (0.85)', profit: ectoTP },
+    { method: 'Ecto OTC (0.9)', profit: ectoOTC },
+    { method: 'Dust TP (0.85)', profit: dustFromEctoTP },
+    { method: 'Dust OTC (0.9)', profit: dustFromEctoOTC }
+  ];
+  methods.sort((a, b) => b.profit - a.profit);
+
+  const tbody = document.querySelector('#ecto-methods tbody');
+  tbody.innerHTML = '';
+  methods.forEach(opt => {
+    const tr = document.createElement('tr');
+    tr.innerHTML = `
+      <td>${opt.method}</td>
+      <td class="${opt.profit < 0 ? 'loss' : ''}">${formatCoins(opt.profit)}</td>
+    `;
+    tbody.appendChild(tr);
+  });
+  
+  return {
+    ectoTP,
+    ectoOTC,
+    dustTP: dustFromEctoTP,
+    dustOTC: dustFromEctoOTC
+  };
+}
+
+/* Update main table */
+async function updateTable(craftables) {
+  const recipeCache = loadCache(RECIPE_CACHE_KEY) || {};
+  let allIds = collectAllIds(craftables.map(c => c.output_item_id), recipeCache);
+  allIds.push(ECTO_ID, DUST_ID); // Add ecto and dust
+  allIds = [...new Set(allIds)]; // unique
+  const priceMap = await fetchPrices(allIds);
+
+  document.getElementById('status').textContent = 'Calculating craft costs...';
+  const memo = {};
+
+  const rowPromises = craftables.map(async (c, i) => {
+    const craftCost = await computeCraftCost(c.output_item_id, priceMap, recipeCache, memo);
+    const fineId = findFineMaterial(c.output_item_id, recipeCache);
+    const fineMaterial = FINE_MATERIALS[fineId] || 'None';
+    const tp = priceMap[c.output_item_id] || {};
+    const disciplines = c.disciplines ? c.disciplines.join(', ') : 'None';
+
+    if (i % 10 === 0) {
+      document.getElementById('status').textContent = 
+        `Calculating craft costs... ${Math.round((i / craftables.length) * 100)}%`;
+    }
+
+    return {
+      name: c.name,
+      craftCost,
+      tpSell: Number.isFinite(tp.tpSell) ? tp.tpSell : null,
+      tpQty: Number.isFinite(tp.tpQuantity) ? tp.tpQuantity : 0,
+      fineMaterial,
+      disciplines
+    };
+  });
+
+  let rows = await Promise.all(rowPromises);
+
+  rows.sort((a, b) => (Number.isFinite(a.craftCost) ? a.craftCost : Infinity) - (Number.isFinite(b.craftCost) ? b.craftCost : Infinity));
+
+  const tbody = document.querySelector('#results tbody');
+  tbody.innerHTML = '';
+  for (const r of rows) {
+    const minValue = Math.min(r.craftCost ?? Infinity, r.tpSell ?? Infinity);
+    const tr = document.createElement('tr');
+    tr.innerHTML = `
+      <td>${r.name}</td>
+      <td>${r.disciplines}</td>
+      <td>${r.fineMaterial}</td>
+      <td class="${r.craftCost === minValue ? 'cheapest' : ''}">${formatCoins(r.craftCost)}</td>
+      <td class="${r.tpSell === minValue ? 'cheapest' : ''}">${formatCoins(r.tpSell)}</td>
+      <td>${r.tpQty}</td>
+    `;
+    tbody.appendChild(tr);
+  }
+
+  // Update ecto methods table
+  const ectoPrice = priceMap[ECTO_ID]?.tpBuy || 0;
+  const dustPrice = priceMap[DUST_ID]?.tpBuy || 0;
+  const { ectoTP, ectoOTC, dustTP, dustOTC } = updateEctoMethodsTable(ectoPrice, dustPrice);
+
+  // Calculate profits for all methods and find best for each item
+  const profitRows = rows.map(r => {
+    const totalCost = (r.craftCost || 0) + SALVAGE_COST;
+    const expectedEcto = ECTO_AVG;
+    
+    const profits = {
+      ectoTP: expectedEcto * ectoTP - totalCost,
+      ectoOTC: expectedEcto * ectoOTC - totalCost,
+      dustTP: expectedEcto * dustTP - totalCost,
+      dustOTC: expectedEcto * dustOTC - totalCost
+    };
+    
+    // Find the best method for highlighting
+    const bestMethod = Object.keys(profits).reduce((a, b) => profits[a] > profits[b] ? a : b);
+    const bestProfit = profits[bestMethod];
+    
+    return {
+      ...r,
+      totalCost,
+      expectedEcto,
+      profits,
+      bestMethod,
+      bestProfit
+    };
+  });
+
+  // SORT BY BEST PROFIT (descending)
+  profitRows.sort((a, b) => b.bestProfit - a.bestProfit);
+
+  const profitTbody = document.querySelector('#profit-results tbody');
+  profitTbody.innerHTML = '';
+  profitRows.forEach(pr => {
+    const tr = document.createElement('tr');
+    const columns = [
+      `<td>${pr.name}</td>`,
+      `<td class="${pr.bestMethod === 'ectoTP' ? 'profit-highlight' : ''} ${pr.profits.ectoTP < 0 ? 'loss' : ''}">${formatCoins(pr.profits.ectoTP)}</td>`,
+      `<td class="${pr.bestMethod === 'ectoOTC' ? 'profit-highlight' : ''} ${pr.profits.ectoOTC < 0 ? 'loss' : ''}">${formatCoins(pr.profits.ectoOTC)}</td>`,
+      `<td class="${pr.bestMethod === 'dustTP' ? 'profit-highlight' : ''} ${pr.profits.dustTP < 0 ? 'loss' : ''}">${formatCoins(pr.profits.dustTP)}</td>`,
+      `<td class="${pr.bestMethod === 'dustOTC' ? 'profit-highlight' : ''} ${pr.profits.dustOTC < 0 ? 'loss' : ''}">${formatCoins(pr.profits.dustOTC)}</td>`
+    ];
+    tr.innerHTML = columns.join('');
+    profitTbody.appendChild(tr);
+  });
+
+  document.getElementById('status').textContent = `Last update: ${new Date().toLocaleTimeString()}`;
+}
+
+/* Load flow */
+async function loadData(forceRefresh = false) {
+  let craftables = !forceRefresh && loadCache(STORAGE_KEY);
+  if (!craftables) {
+    craftables = await buildCraftableList();
+  } else {
+    document.getElementById('status').textContent = 'Loaded craftable list from cache.';
+  }
+
+  await updateTable(craftables);
+  setInterval(() => updateTable(craftables), 120000);
+}
+
+document.getElementById('refreshBtn').addEventListener('click', () => {
+  localStorage.removeItem(STORAGE_KEY);
+  localStorage.removeItem(RECIPE_CACHE_KEY);
+  localStorage.removeItem(PRICE_CACHE_KEY);
+  loadData(true);
+});
+
+loadData().catch(err => {
+  console.error(err);
+  document.getElementById('status').textContent = 'Error: ' + err.message;
+});
+</script>
+</body>
+</html>

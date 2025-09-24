@@ -24,6 +24,17 @@
     .section { margin-top: 20px; }
     .section h2 { margin-bottom: 10px; }
     .method-column { min-width: 120px; }
+    .copy-btn { 
+      display: inline-block; 
+      padding: 2px 6px; 
+      font-size: 12px; 
+      margin-left: 8px; 
+      background: #6c757d; 
+      color: white; 
+      border-radius: 3px; 
+      cursor: pointer; 
+    }
+    .copy-btn:hover { background: #5a6268; }
   </style>
 </head>
 <body>
@@ -119,6 +130,13 @@ function formatCoins(copper) {
 // Round to nearest copper (avoid floating point issues)
 function roundToCopper(value) {
   return Math.round(value);
+}
+
+// Copy text to clipboard silently
+function copyToClipboard(text) {
+  navigator.clipboard.writeText(text).catch(err => {
+    console.error('Failed to copy:', err);
+  });
 }
 
 /* Fetch helpers */
@@ -324,12 +342,12 @@ function findFineMaterial(itemId, recipeCache, visited = new Set()) {
 /* Update ecto methods table */
 function updateEctoMethodsTable(ectoPrice, dustPrice) {
   // Ecto methods (per ecto)
-  const ectoTP = ectoPrice * TP_FEE_RATE;
-  const ectoOTC = ectoPrice * OTC_RATE;
+  const ectoTP = roundToCopper(ectoPrice * TP_FEE_RATE);
+  const ectoOTC = roundToCopper(ectoPrice * OTC_RATE);
   
   // Dust methods (per ecto) - salvage ecto to dust first
-  const dustFromEctoTP = (DUST_AVG * dustPrice * TP_FEE_RATE) - SALVAGE_COST;
-  const dustFromEctoOTC = (DUST_AVG * dustPrice * OTC_RATE) - SALVAGE_COST;
+  const dustFromEctoTP = roundToCopper(DUST_AVG * dustPrice * TP_FEE_RATE) - SALVAGE_COST;
+  const dustFromEctoOTC = roundToCopper(DUST_AVG * dustPrice * OTC_RATE) - SALVAGE_COST;
   
   const methods = [
     { method: 'Ecto TP (0.85)', profit: ectoTP },
@@ -401,9 +419,9 @@ async function updateTable(craftables) {
     const minValue = Math.min(r.craftCost ?? Infinity, r.tpSell ?? Infinity);
     const tr = document.createElement('tr');
     tr.innerHTML = `
-      <td>${r.name}</td>
+      <td>${r.name} <button class="copy-btn" onclick="copyToClipboard('${r.name.replace(/'/g, "\\'")}')">Copy</button></td>
       <td>${r.disciplines}</td>
-      <td>${r.fineMaterial}</td>
+      <td>${r.fineMaterial} ${r.fineMaterial !== 'None' ? `<button class="copy-btn" onclick="copyToClipboard('${r.fineMaterial.replace(/'/g, "\\'")}')">Copy</button>` : ''}</td>
       <td class="${r.craftCost === minValue ? 'cheapest' : ''}">${formatCoins(r.craftCost)}</td>
       <td class="${r.tpSell === minValue ? 'cheapest' : ''}">${formatCoins(r.tpSell)}</td>
       <td>${r.tpQty}</td>
@@ -422,10 +440,10 @@ async function updateTable(craftables) {
     const expectedEcto = ECTO_AVG;
     
     const profits = {
-      ectoTP: expectedEcto * ectoTP - totalCost,
-      ectoOTC: expectedEcto * ectoOTC - totalCost,
-      dustTP: expectedEcto * dustTP - totalCost,
-      dustOTC: expectedEcto * dustOTC - totalCost
+      ectoTP: roundToCopper(expectedEcto * ectoTP - totalCost),
+      ectoOTC: roundToCopper(expectedEcto * ectoOTC - totalCost),
+      dustTP: roundToCopper(expectedEcto * dustTP - totalCost),
+      dustOTC: roundToCopper(expectedEcto * dustOTC - totalCost)
     };
     
     // Find the best method for highlighting

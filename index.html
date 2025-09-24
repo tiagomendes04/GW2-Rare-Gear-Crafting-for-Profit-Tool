@@ -412,8 +412,8 @@ async function updateTable(craftables) {
   }
 
   // Update ecto methods table
-  const ectoPrice = priceMap[ECTO_ID]?.tpBuy || 0;
-  const dustPrice = priceMap[DUST_ID]?.tpBuy || 0;
+  const ectoPrice = priceMap[ECTO_ID]?.tpSell || 0;
+  const dustPrice = priceMap[DUST_ID]?.tpSell || 0;
   const { ectoTP, ectoOTC, dustTP, dustOTC } = updateEctoMethodsTable(ectoPrice, dustPrice);
 
   // Calculate profits for all methods and find best for each item
